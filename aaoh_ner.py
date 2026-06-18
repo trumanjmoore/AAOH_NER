@@ -1,3 +1,5 @@
+import csv
+import os
 import tkinter
 from tkinter import Frame
 from tkinter import Text
@@ -11,10 +13,13 @@ from tkinter import Label
 from threading import Thread
 import glob
 from geopy.geocoders import Nominatim
-import csv
-import subprocess
+from geopy.extra.rate_limiter import RateLimiter
+from geopy.exc import GeocoderTimedOut, GeocoderServiceError, GeocoderUnavailable
+import spacy
 
-
+nlp = spacy.load("en_core_web_sm")
+interview_text = ""
+interview_locations = []
 class Window:
     # create confirmation window
     def __init__(self, key):
@@ -67,11 +72,9 @@ class Window:
         self.matches_label.grid(row=0, column=4)
 
         # interview transcript
-        self.interview_text = Text(left_frame_bot, wrap=WORD, width=int(screen_width / 20), height=int(screen_height / 22))
-        filelist = glob.glob("Input\\*.txt")
-        for file in filelist:
-            with open(file, 'r', encoding='utf-8') as f:
-                self.interview_text.insert(INSERT, f.read())
+        self.interview_text = Text(left_frame_bot, wrap=WORD, width=int(screen_width / 20),
+                                   height=int(screen_height / 22))
+        self.interview_text.insert(INSERT, interview_text)
         self.interview_text.grid(row=0, column=0, sticky="nswe")
 
         # confirmation request
@@ -175,86 +178,87 @@ class Window:
             self.interview_text.tag_remove("next", tag[0], tag[1])
         self.found_words.clear()
 
-
 def geolocate(geo, output, input_text, confirm_button, button_pressed):
-    locations_set = set([])  # collection of location names already seen, tries to limit the amount of times the geocoder has to run
-    address_set = set([])  # collecetion of lat/lon address already seen, sometimes the same location might go by different names
+    locations_set = set(
+        [])  # collection of location names already seen, tries to limit the amount of times the geocoder has to run
+    address_set = set(
+        [])  # collecetion of lat/lon address already seen, sometimes the same location might go by different names
     lat_long_str = ""  # string of all geographical addresses of locations added
 
     bounding_box = [34, -102, 25, -80]  # bounding box for determining if a location needs user confirmation
     importance_benchmark = .5  # importance level to determine if the location is worth adding
 
-    rows = get_locations()
+    print(interview_locations)
 
     gainesville = False
 
-    for row in rows:
-        for col in row:
-            if ("%10s" % col).strip() not in locations_set:
-                location = ("%10s" % col).strip()
-                if location == "Gainesville" and not gainesville:
-                    gainesville = True
-                    continue
-                locations_set.add(location)
-            else:
+    for row in interview_locations:
+        if row not in locations_set:
+            location = row
+            if location == "Gainesville" and not gainesville:
+                gainesville = True
                 continue
+            locations_set.add(location)
+        else:
+            continue
+        try:
+            address = geo(query=location, exactly_one=False, limit=5, addressdetails=True, country_codes='US',
+                                      featuretype='settlement')  # gets location address information
+        except (GeocoderTimedOut, GeocoderServiceError, GeocoderUnavailable) as e:
+            print(f"Geocoding failed for {location}: {e}")
+            continue
 
-            try:
-                address = geo.geocode(query=location, exactly_one=False, limit=5, addressdetails=True,
-                                      country_codes='US', featuretype='settlement')  # gets location address information
-            except:
-                output.insert(END, "Couldn't find address for: " + location + "\n")
-                continue
+        if not address:
+            continue
+        if address[0].raw['addresstype'] == "state":
+            continue  # leaves out states
+        if str(address[0].raw['lat']) + '/' + str(address[0].raw['lon']) in address_set:
+            continue  # checks if this address has already been seen, if not add the address
+        address_set.add(str(address[0].raw['lat']) + '/' + str(address[0].raw['lon']))
+        if float(address[0].raw['importance']) < importance_benchmark:
+            continue  # checks importance level against benchmark
 
-            if address is None:
-                continue
-            if address[0].raw['addresstype'] == "state":
-                continue  # leaves out states
-            if str(address[0].raw['lat']) + '/' + str(address[0].raw['lon']) in address_set:
-                continue  # checks if this address has already been seen, if not add the address
-            address_set.add(str(address[0].raw['lat']) + '/' + str(address[0].raw['lon']))
-            if float(address[0].raw['importance']) < importance_benchmark:
-                continue  # checks importance level against benchmark
-
-            if check_bounds(bounding_box, float(address[0].raw['lat']),float(address[0].raw['lon'])):  #  if the location is in the gulf south no user confirmation necessary
-                lat_long_str = add_location(str(address[0].raw['lat']), str(address[0].raw['lon']), lat_long_str)  # if so, then add the location automatically
-                output.insert(END, "\nLocation Found: " + address[0].raw['display_name'] + "\n")
-                output.see("end")
-                continue
-
-            # if location is not in gulf south, look for user confirmation
-            output.insert(END, "\nFor " + location + ", which location is best?" + "\n")
-            output.insert(END, str(0) + ": " + "Do not include location" + "\n")
-            for i in range(len(address)):
-                output.insert(END, str(i + 1) + ": " + address[i].raw['display_name'] + "\n")
-            output.insert(END, "Please choose an option: " + "\n")
+        if check_bounds(bounding_box, float(address[0].raw['lat']), float(
+                address[0].raw['lon'])):  #  if the location is in the gulf south no user confirmation necessary
+            lat_long_str = add_location(str(address[0].raw['lat']), str(address[0].raw['lon']),
+                                        lat_long_str)  # if so, then add the location automatically
+            output.insert(END, "\nLocation Found: " + address[0].raw['display_name'] + "\n")
             output.see("end")
+            continue
 
-            while True:  #asks for user input
-                confirm_button.wait_variable(button_pressed)
-                if button_pressed.get() == "-1":
-                    exit()
-                confirmation = input_text.get("1.0", END)
-                input_text.delete('1.0', END)
-                if confirmation == "":
-                    continue
-                try:
-                    confirmation = int(confirmation)
-                    if confirmation < 0 or confirmation > len(address):
-                        raise ValueError
-                    if confirmation == 0:
-                        output.insert(END, "Location ignored" + "\n")
-                    else:
-                        output.insert(END, f"Location {confirmation} added" + "\n")
-                        lat_long_str = add_location(str(address[confirmation - 1].raw['lat']),
-                                                    str(address[confirmation - 1].raw['lon']),
-                                                    lat_long_str)  # adds the location the user chose
-                    break
+        # if location is not in gulf south, look for user confirmation
+        output.insert(END, "\nFor " + location + ", which location is best?" + "\n")
+        output.insert(END, str(0) + ": " + "Do not include location" + "\n")
+        for i in range(len(address)):
+            output.insert(END, str(i + 1) + ": " + address[i].raw['display_name'] + "\n")
+        output.insert(END, "Please choose an option: " + "\n")
+        output.see("end")
 
-                except ValueError:
-                    output.insert(END, "Please choose a valid option" + "\n")
+        while True:  #asks for user input
+            confirm_button.wait_variable(button_pressed)
+            if button_pressed.get() == "-1":
+                exit()
+            confirmation = input_text.get("1.0", END)
+            input_text.delete('1.0', END)
+            if confirmation == "":
+                continue
+            try:
+                confirmation = int(confirmation)
+                if confirmation < 0 or confirmation > len(address):
+                    raise ValueError
+                if confirmation == 0:
+                    output.insert(END, "Location ignored" + "\n")
+                else:
+                    output.insert(END, f"Location {confirmation} added" + "\n")
+                    lat_long_str = add_location(str(address[confirmation - 1].raw['lat']),
+                                                str(address[confirmation - 1].raw['lon']),
+                                                lat_long_str)  # adds the location the user chose
+                break
 
-                output.see("end")
+            except ValueError:
+                output.insert(END, "Please choose a valid option" + "\n")
+
+            output.see("end")
 
     output.insert(END, "\nLocations Added! Please check the output file")
     output.see("end")
@@ -263,16 +267,17 @@ def geolocate(geo, output, input_text, confirm_button, button_pressed):
     # gets item description values for omeka
     get_item_values(values_dict)
 
-
-def get_locations():
-    rows = []
-    # reads the locations names that the NER put in the csv file
-    with (open("Output/location_output.csv", 'r') as csvfile):
-        csvreader = csv.reader(csvfile)
-        for row in csvreader:
-            rows.append(row)
-    return rows
-
+def get_text():
+    txt = ""
+    for filename in os.listdir("Input"):
+        if filename.endswith(".txt"):
+            filepath = os.path.join("Input", filename)
+            with open(filepath, "r", encoding="utf-8") as f:
+                txt += f.read()
+    return txt
+def get_locations(txt):
+    doc = nlp(txt)
+    return [ent.text for ent in doc.ents if ent.label_ in ("GPE", "LOC")]
 
 def check_bounds(bounds, lat, lon):
     # checks if the location is within a given bounding box
@@ -282,15 +287,11 @@ def check_bounds(bounds, lat, lon):
                 return True
     else:
         return False
-
-
 def add_location(address_lat, address_lon, latlong_str):
     # adds locations to the lat long string
     latlong_str += address_lat + '/' + address_lon
     latlong_str += ";"
     return latlong_str
-
-
 def get_item_values(values_dict):
     # reads the interview transcript to fill the item values for csv import
     title = False
@@ -303,8 +304,9 @@ def get_item_values(values_dict):
                 continue
             match content.split()[0].strip():
                 case "AAHP":
+                    title_name = "AAHP "
                     if not title:
-                        values_dict['Title'] = content.strip("African American History Project" "()" "\n")
+                        values_dict['Title'] = title_name + content.strip("African American History Project" "()" "\n")
                         title = True
                 case "MFP":
                     if not title:
@@ -319,7 +321,7 @@ def get_item_values(values_dict):
                             continue
                         if content.split()[0].strip("[") == "Keywords:":
                             keywords = ""
-                            for word in content.strip("Keywords:").replace(',', ';').split(";"):
+                            for word in content.strip("[Keywords:").replace(',', ';').split(";"):
                                 keywords += word.strip("[ ]\n")
                                 keywords += ";"
                             keywords = keywords.strip(";")
@@ -358,8 +360,6 @@ def get_item_values(values_dict):
                     break
         # writes output to the csv file
         write_to_file(values_dict)
-
-
 def write_to_file(values_dict):
     # writes the dict values to the csv for csv import to read, and assign item values
     fields = ["Title", "Description", "Table of Contents", "interviewer", "Date", "Latitude/Longitude"]
@@ -371,12 +371,11 @@ def write_to_file(values_dict):
 
 
 if __name__ == '__main__':
-    # runs the NER
-    subprocess.call(['javaw', '-jar', 'stanford_ner//stanford-ner.jar'])
-
     # Enter into Nominatim
-    geolocator = Nominatim(user_agent="AAHP")
-
+    geolocator = Nominatim(user_agent="AAHP (tj.moore@ufl.edu)")
+    geocode = RateLimiter(geolocator.geocode, min_delay_seconds=1)
     # create the confirmation window
-    main_window = Window(geolocator)
+    interview_text = get_text()
+    interview_locations = get_locations(interview_text)
+    main_window = Window(geocode)
     main_window.run_mainloop()
